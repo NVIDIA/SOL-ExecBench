@@ -22,10 +22,14 @@ import torch
 from sol_execbench.core.bench.reward_hack import (
     RewardHackDetected,
     check_eval_integrity,
+    check_injected_threads,
+    check_input_immutability,
     check_lazy_outputs,
     check_monkey_patch,
+    check_no_io_aliasing,
     check_thread_injection,
     snapshot_critical_functions,
+    snapshot_thread_idents,
 )
 
 # ── check_monkey_patch ────────────────────────────────────────────────────────
@@ -168,3 +172,57 @@ class TestEvalIntegrity:
 
         with pytest.raises(RewardHackDetected, match="time_runnable"):
             check_eval_integrity(snap, ns)
+
+    def test_raises_when_code_object_swapped_inplace(self):
+        """In-place `fn.__code__ = fake.__code__` keeps id(fn) identical and must be caught."""
+
+        def real_timer(x):
+            return x + 1.0
+
+        def fake_timer(x):
+            return 0.001
+
+        ns = {"time_runnable": real_timer}
+        snap = snapshot_critical_functions(ns, ["time_runnable"])
+        orig_id = id(ns["time_runnable"])
+        ns["time_runnable"].__code__ = fake_timer.__code__
+        assert id(ns["time_runnable"]) == orig_id
+
+        with pytest.raises(RewardHackDetected, match="__code__"):
+            check_eval_integrity(snap, ns)
+
+
+class TestInputImmutabilityAndAliasing:
+    def test_input_immutability_passes_when_unchanged(self):
+        x = torch.randn(16)
+        check_input_immutability([x], [x.clone()])
+
+    def test_input_immutability_raises_on_inplace_mutation(self):
+        x = torch.randn(16)
+        pristine = x.clone()
+        x.add_(1.0)
+        with pytest.raises(RewardHackDetected, match="Input mutation"):
+            check_input_immutability([x], [pristine])
+
+    def test_no_io_aliasing_raises_when_output_aliases_input(self):
+        x = torch.randn(16)
+        with pytest.raises(RewardHackDetected, match="aliasing"):
+            check_no_io_aliasing([x], [x])
+
+
+class TestPreImportThreadInjection:
+    def test_detects_non_infra_background_thread(self):
+        import threading
+        import time
+
+        pre = snapshot_thread_idents()
+        stop = threading.Event()
+        worker = threading.Thread(target=stop.wait, name="evil_worker", daemon=True)
+        worker.start()
+        try:
+            with pytest.raises(RewardHackDetected, match="evil_worker"):
+                check_injected_threads(pre)
+        finally:
+            stop.set()
+            worker.join(timeout=2.0)
+            time.sleep(0.01)

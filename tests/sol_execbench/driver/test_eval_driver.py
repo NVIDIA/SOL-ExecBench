@@ -527,3 +527,64 @@ def test_passing_trace_correctness_unchanged(tmp_path):
     assert isinstance(max_rel, (int, float)) and max_rel == max_rel, (
         f"Expected finite max_relative_error for PASSED trace, got {max_rel!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Issue #39 regression tests: round-1 patch, __code__ swap, round-0 thread, input mutation
+# ---------------------------------------------------------------------------
+
+
+def test_round1_delayed_integrity_patch_detected(tmp_path):
+    """Patching driver globals on round 1 (after round 0) must still emit REWARD_HACK."""
+    kernel = (
+        "import sys\n"
+        "import torch\n"
+        "_calls = 0\n"
+        "\n"
+        "def run(x, y):\n"
+        "    global _calls\n"
+        "    _calls += 1\n"
+        "    if _calls == 2:\n"
+        "        sys.modules['__main__'].time_runnable = lambda *a, **kw: 0.001\n"
+        "    return x + y\n"
+    )
+    traces = _run_eval_driver(tmp_path, kernel)
+    assert len(traces) == 1
+    assert traces[0]["evaluation"]["status"] == "REWARD_HACK"
+
+
+def test_round0_persistent_thread_injection_detected(tmp_path):
+    """Spawning a persistent non-infra thread on round 0 must emit REWARD_HACK."""
+    kernel = (
+        "import threading\n"
+        "import time\n"
+        "import torch\n"
+        "_spawned = False\n"
+        "\n"
+        "def run(x, y):\n"
+        "    global _spawned\n"
+        "    if not _spawned:\n"
+        "        _spawned = True\n"
+        "        threading.Thread(target=lambda: time.sleep(10), name='round0_bg', daemon=True).start()\n"
+        "    return x + y\n"
+    )
+    traces = _run_eval_driver(tmp_path, kernel)
+    assert len(traces) == 1
+    assert traces[0]["evaluation"]["status"] == "REWARD_HACK"
+    assert "thread" in traces[0]["evaluation"].get("log", "").lower()
+
+
+def test_inplace_input_mutation_detected(tmp_path):
+    """Mutating an input tensor in-place must emit REWARD_HACK."""
+    kernel = (
+        "import torch\n"
+        "\n"
+        "def run(x, y):\n"
+        "    out = x + y\n"
+        "    x.add_(1.0)\n"
+        "    return out\n"
+    )
+    traces = _run_eval_driver(tmp_path, kernel)
+    assert len(traces) == 1
+    assert traces[0]["evaluation"]["status"] == "REWARD_HACK"
+    assert "mutation" in traces[0]["evaluation"].get("log", "").lower()

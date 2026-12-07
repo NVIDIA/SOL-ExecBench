@@ -126,10 +126,14 @@ from sol_execbench.core.bench.io import (  # noqa: E402
 from sol_execbench.core.bench.reward_hack import (  # noqa: E402
     RewardHackDetected,
     check_eval_integrity,
+    check_injected_threads,
+    check_input_immutability,
     check_lazy_outputs,
     check_monkey_patch,
+    check_no_io_aliasing,
     check_thread_injection,
     snapshot_critical_functions,
+    snapshot_thread_idents,
 )
 from sol_execbench.core.bench.timing import time_runnable  # noqa: E402
 from sol_execbench.core.bench.utils import (  # noqa: E402
@@ -191,6 +195,9 @@ _CRITICAL_NAMES = [
     "check_monkey_patch",
     "check_lazy_outputs",
     "check_thread_injection",
+    "check_injected_threads",
+    "check_input_immutability",
+    "check_no_io_aliasing",
     "check_eval_integrity",
     "_call_and_collect_outputs",
     "gen_inputs",
@@ -201,6 +208,7 @@ _CRITICAL_NAMES = [
 _integrity_snapshot = snapshot_critical_functions(globals(), _CRITICAL_NAMES)
 # Keep a local reference so that patching the name in globals() is ineffective.
 _check_integrity = check_eval_integrity
+_pre_import_thread_idents = snapshot_thread_idents()
 
 # ── Resolve user function ─────────────────────────────────────────────────────
 if "::" in _entry_point:
@@ -475,6 +483,11 @@ for _workload in workloads:
             _correctness_failed = True
             break
 
+        # Snapshot pristine inputs before user call to detect in-place mutation.
+        _pristine_inputs = [
+            t.clone() if isinstance(t, torch.Tensor) else t for t in _inputs
+        ]
+
         # -- Run user function (DPS=True or False per solution spec) --
         # Round 0 also serves as a warmup call: JIT compilers (torch.compile,
         # Triton, CuTe DSL) spawn infrastructure threads on first call.
@@ -506,42 +519,53 @@ for _workload in workloads:
             _correctness_failed = True
             break
 
-        # -- Round 0 only: integrity, thread snapshot, lazy, shape/dtype --
-        if _round == 0:
-            if _reward_hack_check(
-                _workload, _check_integrity, _integrity_snapshot, globals()
-            ):
-                _correctness_failed = True
-                break
+        # -- Per-round integrity, immutability, aliasing, lazy, and shape/dtype checks --
+        if _reward_hack_check(
+            _workload, _check_integrity, _integrity_snapshot, globals()
+        ):
+            _correctness_failed = True
+            break
 
+        if _reward_hack_check(_workload, check_lazy_outputs, _user_outputs):
+            _correctness_failed = True
+            break
+
+        if _reward_hack_check(
+            _workload, check_input_immutability, _inputs, _pristine_inputs
+        ):
+            _correctness_failed = True
+            break
+
+        if _reward_hack_check(_workload, check_no_io_aliasing, _inputs, _user_outputs):
+            _correctness_failed = True
+            break
+
+        if _round == 0:
             # Capture stable post-JIT thread count; the check after
-            # time_runnable will catch threads injected during timing.
+            # time_runnable will catch threads injected during timing, while
+            # check_injected_threads() catches non-infra threads spawned on round 0.
             _threads_before = threading.active_count()
 
-            if _reward_hack_check(_workload, check_lazy_outputs, _user_outputs):
-                _correctness_failed = True
+        _shape_dtype_issue: Optional[EvaluationStatus] = None
+        for _ref_out, _usr_out in zip(_ref_outputs, _user_outputs):
+            if _ref_out.shape != _usr_out.shape:
+                _shape_dtype_issue = EvaluationStatus.INCORRECT_SHAPE
+                break
+            if _ref_out.dtype != _usr_out.dtype:
+                _shape_dtype_issue = EvaluationStatus.INCORRECT_DTYPE
                 break
 
-            _shape_dtype_issue: Optional[EvaluationStatus] = None
-            for _ref_out, _usr_out in zip(_ref_outputs, _user_outputs):
-                if _ref_out.shape != _usr_out.shape:
-                    _shape_dtype_issue = EvaluationStatus.INCORRECT_SHAPE
-                    break
-                if _ref_out.dtype != _usr_out.dtype:
-                    _shape_dtype_issue = EvaluationStatus.INCORRECT_DTYPE
-                    break
-
-            if _shape_dtype_issue is not None:
-                _emit(
-                    Trace(
-                        definition=definition.name,
-                        solution=_solution_name,
-                        workload=_workload,
-                        evaluation=_make_eval(_shape_dtype_issue, _device, None),
-                    )
+        if _shape_dtype_issue is not None:
+            _emit(
+                Trace(
+                    definition=definition.name,
+                    solution=_solution_name,
+                    workload=_workload,
+                    evaluation=_make_eval(_shape_dtype_issue, _device, None),
                 )
-                _correctness_failed = True
-                break
+            )
+            _correctness_failed = True
+            break
 
         # -- Numerical correctness check (every round) --
         _numerically_wrong = False
@@ -611,10 +635,16 @@ for _workload in workloads:
         )
         continue
 
-    # -- Thread injection defense check --
+    # -- Post-timing integrity, monkey-patch, and thread injection checks --
+    if _reward_hack_check(_workload, _check_integrity, _integrity_snapshot, globals()):
+        continue
+    if _reward_hack_check(_workload, check_monkey_patch):
+        continue
     if _reward_hack_check(
         _workload, check_thread_injection, _threads_before, threading.active_count()
     ):
+        continue
+    if _reward_hack_check(_workload, check_injected_threads, _pre_import_thread_idents):
         continue
 
     # -- Reference latency (for speedup factor) —always return-value style --
