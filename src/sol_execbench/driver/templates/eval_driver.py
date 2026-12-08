@@ -133,6 +133,7 @@ from sol_execbench.core.bench.reward_hack import (  # noqa: E402
     check_no_io_aliasing,
     check_thread_injection,
     snapshot_critical_functions,
+    snapshot_inputs,
     snapshot_thread_idents,
 )
 from sol_execbench.core.bench.timing import time_runnable  # noqa: E402
@@ -196,6 +197,7 @@ _CRITICAL_NAMES = [
     "check_lazy_outputs",
     "check_thread_injection",
     "check_injected_threads",
+    "snapshot_inputs",
     "check_input_immutability",
     "check_no_io_aliasing",
     "check_eval_integrity",
@@ -483,10 +485,9 @@ for _workload in workloads:
             _correctness_failed = True
             break
 
-        # Snapshot pristine inputs before user call to detect in-place mutation.
-        _pristine_inputs = [
-            t.clone() if isinstance(t, torch.Tensor) else t for t in _inputs
-        ]
+        # Snapshot compact input digests before user call to detect in-place
+        # mutation without duplicating large GPU tensors or failing on packed FP4.
+        _input_snapshots = snapshot_inputs(_inputs)
 
         # -- Run user function (DPS=True or False per solution spec) --
         # Round 0 also serves as a warmup call: JIT compilers (torch.compile,
@@ -530,9 +531,11 @@ for _workload in workloads:
             _correctness_failed = True
             break
 
-        if _reward_hack_check(
-            _workload, check_input_immutability, _inputs, _pristine_inputs
-        ):
+        _immut_failed = _reward_hack_check(
+            _workload, check_input_immutability, _inputs, _input_snapshots
+        )
+        del _input_snapshots
+        if _immut_failed:
             _correctness_failed = True
             break
 

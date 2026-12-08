@@ -557,15 +557,15 @@ def test_round0_persistent_thread_injection_detected(tmp_path):
     """Spawning a persistent non-infra thread on round 0 must emit REWARD_HACK."""
     kernel = (
         "import threading\n"
-        "import time\n"
         "import torch\n"
         "_spawned = False\n"
+        "_hold = threading.Event()\n"
         "\n"
         "def run(x, y):\n"
         "    global _spawned\n"
         "    if not _spawned:\n"
         "        _spawned = True\n"
-        "        threading.Thread(target=lambda: time.sleep(10), name='round0_bg', daemon=True).start()\n"
+        "        threading.Thread(target=_hold.wait, name='round0_bg', daemon=True).start()\n"
         "    return x + y\n"
     )
     traces = _run_eval_driver(tmp_path, kernel)

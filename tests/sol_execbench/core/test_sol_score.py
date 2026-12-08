@@ -25,9 +25,16 @@ def test_sol_score_clamped_without_singularity_below_sol():
         assert score == 1.0
 
 
-def test_sol_score_nonpositive_inputs():
+def test_sol_score_nonpositive_and_nonfinite_inputs():
     assert sol_score(0.0, 1.5, 1.0) == 0.0
     assert sol_score(-0.1, 1.5, 1.0) == 0.0
     assert sol_score(1.0, 1.5, 0.0) == 0.0
+    assert sol_score(1.0, 0.0, 1.0) == 0.0
+    assert sol_score(1.0, -1.0, 1.0) == 0.0
     assert sol_score(1.0, 1.0, 1.0) == 1.0
     assert sol_score(1.2, 1.0, 1.0) == 0.0
+    assert sol_score(float("nan"), 1.5, 1.0) == 0.0
+    assert sol_score(1.0, float("nan"), 1.0) == 0.0
+    assert sol_score(1.0, 1.5, float("nan")) == 0.0
+    assert sol_score(float("inf"), 1.5, 1.0) == 0.0
+    assert sol_score(float("-inf"), 1.5, 1.0) == 0.0
