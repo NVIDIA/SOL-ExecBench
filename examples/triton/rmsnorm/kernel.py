@@ -45,6 +45,6 @@ def rmsnorm_fwd(x, weight, output):
     grid = (batch_size,)
 
     _rmsnorm_fwd_kernel[grid](
-        x, output, weight, 1e-6, n_cols,
+        x, output, weight, 1e-5, n_cols,
         BLOCK_SIZE=BLOCK_SIZE,
     )
